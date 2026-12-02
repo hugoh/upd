@@ -274,3 +274,10 @@ jobs:
           # not to anything added later, such as a Homebrew tap.
           case "$TAG" in *-*) args+=(--publishers github-release) ;; esac
           anodizer release --merge --skip=preflight --resume-release "${args[@]}"
+      # Cloudsmith's free plan has no retention, and anodizer's keep_versions has left old
+      # releases behind, so prune explicitly. A pre-release is never uploaded there.
+      - name: Prune old Cloudsmith packages
+        if: ${{ !contains(needs.tag.outputs.tag, '-') }}
+        uses: hugoh/rust-tools/.github/actions/prune-cloudsmith@6cd7dce2e2b351e5da954aae305b183c2a126ac8 # main (#27)
+        with:
+          api-key: ${{ secrets.CLOUDSMITH_API_KEY }}
