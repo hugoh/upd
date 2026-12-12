@@ -8,6 +8,10 @@ use std::sync::Once;
 pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        #[allow(
+            deprecated,
+            reason = "ring has no post-quantum support; switching providers is out of scope"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
