@@ -1,13 +1,16 @@
 //! The command run while the connection is down, repeated with exponential backoff.
 
-use std::process::Stdio;
-use std::sync::Arc;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command as Process};
+use tokio::process::{Child, ChildStderr, Command as Process};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +23,8 @@ use crate::stats::status::DownActionStatus;
 pub const STOP_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_FACTOR: f32 = 1.5;
 const STDERR_CAP: usize = 8 * 1024;
+/// How long to wait for the rest of an exited command's stderr before logging it.
+const STDERR_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownAction {
@@ -52,7 +57,7 @@ fn schedule(repeat: Duration, limit: Option<Duration>) -> impl Iterator<Item = D
 pub struct DownActionHandle {
     cancel: CancellationToken,
     skip_stop: Arc<AtomicBool>,
-    join: JoinHandle<()>,
+    join: JoinHandle<Option<u32>>,
     status: watch::Receiver<DownActionStatus>,
 }
 
@@ -69,23 +74,30 @@ impl DownActionHandle {
 
     /// Like [`stop`](Self::stop), without the stop command: for when the connection has not
     /// come back, as when upd shuts down or the monitor is replaced by a reload.
-    pub async fn abandon(self) {
+    ///
+    /// Returns what the stop command would have been told if the command ran, for
+    /// [`DownAction::start`] to take over.
+    pub async fn abandon(self) -> Option<u32> {
         self.skip_stop.store(true, Ordering::Release);
-        self.end().await;
+        self.end().await
     }
 
-    async fn end(self) {
+    async fn end(self) -> Option<u32> {
         self.cancel.cancel();
-        if let Err(err) = self.join.await {
+        self.join.await.unwrap_or_else(|err| {
             error!(%err, "down action task failed");
-        }
+            None
+        })
     }
 }
 
 impl DownAction {
     /// Starts the loop; it runs until the handle is stopped.
+    ///
+    /// `owed_stop` is what an [abandoned](DownActionHandle::abandon) loop returned: its command
+    /// ran, so the stop command is due even if this loop never gets to run it again.
     #[must_use]
-    pub fn start(&self) -> DownActionHandle {
+    pub fn start(&self, owed_stop: Option<u32>) -> DownActionHandle {
         let cancel = CancellationToken::new();
         let skip_stop = Arc::new(AtomicBool::new(false));
         let (sender, status) = watch::channel(DownActionStatus {
@@ -94,10 +106,12 @@ impl DownAction {
             backoff_capped: false,
         });
         debug!("starting down action loop");
-        let join = tokio::spawn(
-            self.clone()
-                .run(cancel.clone(), Arc::clone(&skip_stop), sender),
-        );
+        let join = tokio::spawn(self.clone().run(
+            cancel.clone(),
+            Arc::clone(&skip_stop),
+            sender,
+            owed_stop,
+        ));
         DownActionHandle {
             cancel,
             skip_stop,
@@ -111,14 +125,14 @@ impl DownAction {
         cancel: CancellationToken,
         skip_stop: Arc<AtomicBool>,
         status: watch::Sender<DownActionStatus>,
-    ) {
+        mut owed_stop: Option<u32>,
+    ) -> Option<u32> {
         let mut waits = self
             .repeat
             .map(|repeat| schedule(repeat, self.backoff_limit));
         let mut wait = self.after;
         let mut iteration = 0_u32;
         let mut running: Option<Running> = None;
-        let mut ran = false;
 
         loop {
             tokio::select! {
@@ -129,7 +143,7 @@ impl DownAction {
             if let Some(previous) = running.take() {
                 previous.kill().await;
             }
-            ran = true;
+            owed_stop = Some(iteration);
             running = Running::spawn(&self.exec, iteration);
 
             let Some(next) = waits.as_mut().and_then(Iterator::next) else {
@@ -138,6 +152,7 @@ impl DownAction {
                 break;
             };
             iteration += 1;
+            owed_stop = Some(iteration);
             wait = next;
             status.send_replace(DownActionStatus {
                 iteration,
@@ -150,12 +165,19 @@ impl DownAction {
         if let Some(last) = running {
             last.kill().await;
         }
+        if skip_stop.load(Ordering::Acquire) {
+            return owed_stop;
+        }
         // The stop command reports on what the command did, so it has nothing to say if it never ran.
-        if let Some(stop) = self
-            .stop_exec
-            .as_ref()
-            .filter(|_| ran && !skip_stop.load(Ordering::Acquire))
-        {
+        if let Some(iteration) = owed_stop {
+            self.run_stop(iteration).await;
+        }
+        None
+    }
+
+    /// Runs the stop command, if there is one, to completion.
+    pub async fn run_stop(self, iteration: u32) {
+        if let Some(stop) = &self.stop_exec {
             run_stop_command(stop, iteration).await;
         }
     }
@@ -170,8 +192,8 @@ struct Running {
 impl Running {
     fn spawn(command: &Command, iteration: u32) -> Option<Self> {
         info!(exec = %command, iteration, "executing command");
-        let child = match start(command, iteration) {
-            Ok(child) => child,
+        let mut group = match Group::start(command, iteration) {
+            Ok(group) => group,
             Err(err) => {
                 error!(exec = %command, %err, "failed to run");
                 return None;
@@ -183,14 +205,14 @@ impl Running {
             let kill = kill.clone();
             let command = command.clone();
             async move {
-                let mut child = child;
                 tokio::select! {
                     () = kill.cancelled() => {
                         warn!(exec = %command, "killing current command");
-                        kill_tree(&mut child).await;
                     }
-                    () = wait_logged(&mut child, &command) => {}
+                    () = group.wait_logged(&command) => kill.cancelled().await,
                 }
+                // Also when the command has exited: what it started may still be running.
+                group.kill().await;
             }
         });
         Some(Self { kill, watcher })
@@ -202,87 +224,136 @@ impl Running {
     }
 }
 
-fn start(command: &Command, iteration: u32) -> std::io::Result<Child> {
-    let mut process = Process::new(command.program());
-    process
-        .args(command.args())
-        .env("UPD_ITERATION", iteration.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Its own process group, so that killing it also reaches what it started.
-    #[cfg(unix)]
-    process.process_group(0);
-    process.spawn()
+/// A command in a process group of its own, so that killing it also reaches what it started.
+///
+/// The command is not reaped when it exits, only by [`kill`](Self::kill) or [`reap`](Self::reap):
+/// until then its process ID, which is also the group's, cannot be given to another process, and
+/// it is safe to signal the group.
+struct Group {
+    leader: Child,
+    id: Pid,
+    stderr: Stderr,
 }
 
-/// Kills the command and anything it started, then reaps it.
-async fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    if let Some(group) = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+impl Group {
+    fn start(command: &Command, iteration: u32) -> std::io::Result<Self> {
+        let mut leader = Process::new(command.program())
+            .args(command.args())
+            .env("UPD_ITERATION", iteration.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()?;
+        let id = leader
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| std::io::Error::other("the command has no process ID"))?;
+        let stderr = Stderr::collect(leader.stderr.take());
+        Ok(Self { leader, id, stderr })
     }
-    if let Err(err) = child.kill().await {
-        warn!(%err, "failed to kill command");
+
+    /// Waits for the command to exit, leaving it to be reaped.
+    async fn exited(&self) -> std::io::Result<ExitStatus> {
+        let mut children = signal(SignalKind::child())?;
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        loop {
+            if let Some(status) = waitid(WaitId::Pid(self.id), options)? {
+                // The encoding of `wait`: the exit code in the second byte, or the signal.
+                return Ok(ExitStatus::from_raw(status.exit_status().map_or_else(
+                    || status.terminating_signal().unwrap_or_default(),
+                    |code| code << 8,
+                )));
+            }
+            children.recv().await;
+        }
+    }
+
+    /// Waits for the command to exit and logs a failure with what it wrote to stderr.
+    async fn wait_logged(&mut self, command: &Command) {
+        match self.exited().await {
+            Ok(status) if status.success() => debug!(exec = %command, "command succeeded"),
+            Ok(status) => {
+                let stderr = self.stderr.text().await;
+                warn!(exec = %command, %status, %stderr, "error executing command");
+            }
+            Err(err) => warn!(exec = %command, %err, "error waiting for command"),
+        }
+    }
+
+    /// Kills the command and anything it started, then reaps it.
+    async fn kill(mut self) {
+        let _ = kill_process_group(self.id, Signal::KILL);
+        self.reap().await;
+    }
+
+    /// Reaps the command, killing it if it is still running, but nothing it started.
+    async fn reap(&mut self) {
+        if let Err(err) = self.leader.kill().await {
+            warn!(%err, "failed to kill command");
+        }
     }
 }
 
 async fn run_stop_command(command: &Command, iteration: u32) {
     info!(exec = %command, iteration, "executing stop command");
-    let mut child = match start(command, iteration) {
-        Ok(child) => child,
+    let mut group = match Group::start(command, iteration) {
+        Ok(group) => group,
         Err(err) => {
             warn!(exec = %command, %err, "failed to execute stop command");
             return;
         }
     };
 
-    if tokio::time::timeout(STOP_EXEC_TIMEOUT, wait_logged(&mut child, command))
+    if tokio::time::timeout(STOP_EXEC_TIMEOUT, group.wait_logged(command))
         .await
-        .is_err()
+        .is_ok()
     {
+        group.reap().await;
+    } else {
         warn!(exec = %command, "stop command timed out");
-        kill_tree(&mut child).await;
+        group.kill().await;
     }
 }
 
-/// Waits for exit and logs a failure with whatever the command wrote to stderr.
-async fn wait_logged(child: &mut Child, command: &Command) {
-    let stderr = child.stderr.take();
-    let (status, stderr) = tokio::join!(child.wait(), read_capped(stderr, STDERR_CAP));
+/// The start of what a command writes to stderr, read by a task of its own until every process
+/// that holds the pipe has closed it. That can be long after the command exits.
+struct Stderr {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
 
-    match status {
-        Ok(status) if status.success() => debug!(exec = %command, "command succeeded"),
-        Ok(status) => warn!(
-            exec = %command,
-            %status,
-            stderr = %String::from_utf8_lossy(&stderr).trim(),
-            "error executing command"
-        ),
-        Err(err) => warn!(exec = %command, %err, "error waiting for command"),
+impl Stderr {
+    fn collect(pipe: Option<ChildStderr>) -> Self {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let reader = tokio::spawn({
+            let kept = Arc::clone(&kept);
+            async move {
+                if let Some(pipe) = pipe {
+                    read_capped(pipe, STDERR_CAP, &kept).await;
+                }
+            }
+        });
+        Self { kept, reader }
+    }
+
+    /// What an exited command wrote. Waits briefly for the reader to catch up.
+    async fn text(&mut self) -> String {
+        let _ = tokio::time::timeout(STDERR_GRACE, &mut self.reader).await;
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&kept).trim().to_owned()
     }
 }
 
 /// Reads to the end, keeping only the first `cap` bytes so a chatty command cannot fill the pipe.
-async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> Vec<u8> {
-    let Some(mut reader) = reader else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize, kept: &Mutex<Vec<u8>>) {
     let mut chunk = [0_u8; 1024];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => return kept,
-            Ok(read) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&chunk[..read.min(room)]);
-            }
-        }
+    while let Ok(read @ 1..) = reader.read(&mut chunk).await {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = cap.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..read.min(room)]);
     }
 }
 
@@ -333,10 +404,13 @@ mod tests {
     async fn stderr_is_capped_but_fully_drained() {
         let data = vec![b'x'; 5000];
 
-        let kept = read_capped(Some(data.as_slice()), 100).await;
+        let kept = Mutex::default();
+        let mut reader = data.as_slice();
 
-        assert_eq!(kept.len(), 100);
-        assert!(read_capped(None::<&[u8]>, 100).await.is_empty());
+        read_capped(&mut reader, 100, &kept).await;
+
+        assert_eq!(kept.into_inner().unwrap().len(), 100);
+        assert!(reader.is_empty());
     }
 
     fn append_command(file: &Path, text: &str) -> Command {
@@ -368,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn repeats_with_an_increasing_iteration_then_runs_the_stop_command() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), Some(ms(20))).start();
+        let handle = action(dir.path(), Some(ms(20))).start(None);
 
         tokio::time::sleep(ms(400)).await;
         handle.stop().await;
@@ -385,7 +459,7 @@ mod tests {
     #[tokio::test]
     async fn without_repeat_the_command_runs_once() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), None).start();
+        let handle = action(dir.path(), None).start(None);
 
         tokio::time::sleep(ms(300)).await;
         handle.stop().await;
@@ -399,7 +473,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.after = secs(60);
-        let handle = down.start();
+        let handle = down.start(None);
 
         handle.stop().await;
 
@@ -413,7 +487,7 @@ mod tests {
         let mut down = action(dir.path(), Some(ms(20)));
         down.after = secs(60);
         down.backoff_limit = Some(ms(20));
-        let handle = down.start();
+        let handle = down.start(None);
 
         assert_eq!(
             handle.status(),
@@ -431,7 +505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.exec = Command::parse("/nonexistent/upd-test-binary").unwrap();
-        let handle = down.start();
+        let handle = down.start(None);
 
         tokio::time::sleep(ms(100)).await;
         assert!(handle.status().iteration >= 1);
@@ -447,7 +521,7 @@ mod tests {
         let mut down = action(dir.path(), None);
         down.exec =
             Command::parse(&format!("sh -c 'sleep 1; touch {}'", marker.display())).unwrap();
-        let handle = down.start();
+        let handle = down.start(None);
 
         tokio::time::sleep(ms(200)).await;
         handle.stop().await;
@@ -459,16 +533,48 @@ mod tests {
     #[tokio::test]
     async fn abandoning_kills_the_command_but_skips_the_stop_command() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), Some(ms(20))).start();
+        let handle = action(dir.path(), Some(ms(20))).start(None);
         tokio::time::sleep(ms(150)).await;
 
-        handle.abandon().await;
+        let owed_stop = handle.abandon().await;
 
         assert!(!lines(&dir.path().join("exec")).is_empty());
         assert!(lines(&dir.path().join("stop")).is_empty());
+        assert!(owed_stop.is_some());
     }
 
-    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_command_owed_by_an_abandoned_loop_is_run_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut down = action(dir.path(), None);
+        down.after = secs(60);
+
+        let owed_stop = down.start(Some(7)).abandon().await;
+        assert_eq!(owed_stop, Some(7), "still owed");
+        down.start(owed_stop).stop().await;
+
+        assert!(lines(&dir.path().join("exec")).is_empty());
+        assert_eq!(lines(&dir.path().join("stop")), ["stop7"]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_command_may_leave_a_process_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let mut down = action(dir.path(), None);
+        down.stop_exec = Some(
+            Command::parse(&format!("sh -c '(sleep 1; touch {}) &'", done.display())).unwrap(),
+        );
+        let handle = down.start(Some(0));
+
+        tokio::time::timeout(ms(800), handle.stop())
+            .await
+            .expect("it is over when the command exits");
+        tokio::time::sleep(ms(1500)).await;
+
+        assert!(done.exists(), "the background process was left alone");
+    }
+
     #[tokio::test]
     async fn programs_started_by_the_command_are_killed_too() {
         let dir = tempfile::tempdir().unwrap();
@@ -479,7 +585,7 @@ mod tests {
             pid_file.display()
         ))
         .unwrap();
-        let handle = down.start();
+        let handle = down.start(None);
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_file)
                 && let Ok(pid) = text.trim().parse::<u32>()
@@ -499,7 +605,6 @@ mod tests {
         assert!(!process_exists(pid), "the grandchild survived");
     }
 
-    #[cfg(unix)]
     fn process_exists(pid: u32) -> bool {
         std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
@@ -513,7 +618,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.backoff_limit = Some(ms(20));
-        let handle = down.start();
+        let handle = down.start(None);
 
         tokio::time::sleep(ms(200)).await;
 

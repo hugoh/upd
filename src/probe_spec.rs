@@ -56,6 +56,8 @@ pub enum ProbeSpecError {
     MissingDomain,
     #[error("dns resolver must be an IP address, got {0:?}")]
     ResolverNotAnIp(String),
+    #[error("dns check needs a name the resolver has to look up, not {0:?}")]
+    DomainNeedsNoLookup(String),
 }
 
 impl TryFrom<String> for ProbeSpec {
@@ -89,6 +91,9 @@ impl ProbeSpec {
                 if domain.is_empty() {
                     return Err(ProbeSpecError::MissingDomain);
                 }
+                if needs_no_lookup(domain) {
+                    return Err(ProbeSpecError::DomainNeedsNoLookup(domain.to_owned()));
+                }
                 Ok(Self::Dns {
                     resolver: SocketAddr::new(ip, url.port().unwrap_or(DEFAULT_DNS_PORT)),
                     domain: domain.to_owned(),
@@ -118,6 +123,14 @@ impl ProbeSpec {
             Self::Dns { resolver, .. } => resolver.to_string(),
         }
     }
+}
+
+/// Whether the DNS client answers for `domain` itself (IP addresses, and `localhost` and names
+/// below it), so that a check would succeed without the resolver being asked.
+fn needs_no_lookup(domain: &str) -> bool {
+    let name = domain.strip_suffix('.').unwrap_or(domain);
+    let top = name.rsplit('.').next().unwrap_or(name);
+    name.parse::<IpAddr>().is_ok() || top.eq_ignore_ascii_case("localhost")
 }
 
 fn host_text(url: &Url) -> Option<String> {
@@ -204,6 +217,16 @@ mod tests {
             parse("dns://resolver.example/example.com"),
             Err(ProbeSpecError::ResolverNotAnIp("resolver.example".into()))
         );
+    }
+
+    #[test]
+    fn dns_refuses_names_that_are_answered_without_asking_the_resolver() {
+        for domain in ["8.8.8.8", "::1", "localhost", "LOCALHOST.", "a.localhost"] {
+            let result = parse(&format!("dns://1.1.1.1/{domain}"));
+
+            assert!(result.is_err(), "{domain}: {result:?}");
+        }
+        assert!(parse("dns://1.1.1.1/notlocalhost").is_ok());
     }
 
     #[test]

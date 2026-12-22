@@ -8,10 +8,16 @@ use crate::version::VERSION;
 #[derive(Debug, Parser)]
 #[command(name = "upd", version = VERSION)]
 pub struct Cli {
-    /// Use the specified TOML configuration file [default: the first that exists of
-    /// ./.upd.toml, $`XDG_CONFIG_HOME/upd/upd.toml`, $`XDG_CONFIG_DIRS/upd/upd.toml` and
-    /// /etc/upd/upd.toml].
-    #[arg(short, long, value_name = "FILE", env = "UPD_CONFIG")]
+    /// The TOML configuration file to use.
+    #[arg(
+        short,
+        long,
+        value_name = "FILE",
+        env = "UPD_CONFIG",
+        help = "Use the specified TOML configuration file [default: the first that exists of \
+                ./.upd.toml, $XDG_CONFIG_HOME/upd/upd.toml, $XDG_CONFIG_DIRS/upd/upd.toml and \
+                /etc/upd/upd.toml]"
+    )]
     pub config: Option<PathBuf>,
 
     /// Display debugging output in the console.

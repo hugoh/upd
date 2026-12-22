@@ -13,6 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
@@ -110,6 +111,12 @@ pub struct ServeOptions {
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Clients beyond this many wait to be accepted, so that they cannot use up the file descriptors
+/// that the probes need.
+const MAX_CONNECTIONS: usize = 64;
+/// The pause after a connection cannot be accepted, as the next attempt is likely to fail too.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 impl ServeOptions {
     #[must_use]
     pub fn new(read_timeout: Duration) -> Self {
@@ -133,22 +140,34 @@ pub async fn serve(
 
     let connections = TaskTracker::new();
     let hard_stop = CancellationToken::new();
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            accepted = listener.accept() => match accepted {
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let accept = async {
+        // The semaphore is never closed, so this only ends by being dropped.
+        while let Ok(slot) = Arc::clone(&slots).acquire_owned().await {
+            match listener.accept().await {
                 Ok((stream, _)) => {
-                    connections.spawn(serve_connection(
+                    let connection = serve_connection(
                         stream,
                         service.clone(),
                         options.read_timeout,
                         cancel.clone(),
                         hard_stop.clone(),
-                    ));
+                    );
+                    connections.spawn(async move {
+                        connection.await;
+                        drop(slot);
+                    });
                 }
-                Err(err) => warn!(%err, "error accepting a stats connection"),
-            },
+                Err(err) => {
+                    warn!(%err, "error accepting a stats connection");
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                }
+            }
         }
+    };
+    tokio::select! {
+        () = cancel.cancelled() => {}
+        () = accept => {}
     }
 
     drop(listener);

@@ -187,19 +187,24 @@ impl Status {
         periods
             .iter()
             .zip(tracker.totals(now))
-            .map(|(&period, totals)| PeriodReport::new(period, totals))
+            .map(|(&period, totals)| PeriodReport::new(period, totals, tracker.watched()))
             .collect()
     }
 }
 
 impl PeriodReport {
-    /// Availability is the share of observed time spent up. Downtime and coverage are scaled to
-    /// the period, since the buckets at the window's edge reach slightly beyond it.
-    fn new(period: Duration, totals: Totals) -> Self {
+    /// Availability is the share of observed time spent up. Coverage comes from the time watched,
+    /// not from the buckets, whose sum falls short of the period or exceeds it by up to a bucket
+    /// or a check interval. Downtime is scaled to it.
+    fn new(period: Duration, totals: Totals, watched: Duration) -> Self {
         let observed = totals.up + totals.down;
         let availability =
             (!observed.is_zero()).then(|| totals.up.as_secs_f64() / observed.as_secs_f64());
-        let coverage = observed.min(period);
+        let coverage = if observed.is_zero() {
+            Duration::ZERO
+        } else {
+            watched.min(period)
+        };
         #[allow(clippy::cast_precision_loss)]
         let failure_rate = (totals.probes > 0).then(|| totals.failed as f64 / totals.probes as f64);
 
@@ -341,6 +346,26 @@ mod tests {
 
         assert_eq!(json["reports"][0]["coverage"], "2m");
         assert_eq!(json["reports"][0]["availability"], "100.000 %");
+    }
+
+    #[test]
+    fn coverage_goes_away_once_the_whole_period_has_been_watched() {
+        let t0 = Instant::now();
+        let periods = [secs(86_400)];
+        let mut status = Status::new(t0);
+        status.configure(&periods, BucketConfig::default(), t0);
+
+        for minute in 0..=3 * 1440 {
+            let now = t0 + secs(minute * 60);
+            status.record_round(true, now);
+            let json = render(&status, &periods, now + secs(30));
+
+            assert_eq!(
+                json["reports"][0].get("coverage").is_some(),
+                minute < 1440,
+                "minute {minute}: {json}"
+            );
+        }
     }
 
     #[test]
