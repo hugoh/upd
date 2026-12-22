@@ -21,7 +21,7 @@ Tool to monitor if the network connection is up
 Usage: upd [OPTIONS]
 
 Options:
-  -c, --config <FILE>  Use the specified TOML configuration file [env: UPD_CONFIG=]
+  -c, --config <FILE>  Use the specified TOML configuration file [default: the first that exists of ./.upd.toml, $XDG_CONFIG_HOME/upd/upd.toml, $XDG_CONFIG_DIRS/upd/upd.toml and /etc/upd/upd.toml] [env: UPD_CONFIG=]
   -d, --debug          Display debugging output in the console
   -h, --help           Print help
   -V, --version        Print version
@@ -30,7 +30,7 @@ Options:
 Send `SIGHUP` to reload the configuration. If the new file is invalid, the error is logged and
 the running configuration stays in force. `SIGINT` and `SIGTERM` shut down gracefully. A running
 down-action command is killed; `stopExec` runs only when the connection comes back after the
-command has run at least once.
+command has run at least once, before or after a reload.
 
 ## Configuration
 
@@ -61,11 +61,11 @@ Unknown keys in the file are rejected, so a typo fails at startup instead of bei
 setting that is not there is off: leave out `stats.port` to have no stats server, and leave out
 `downAction.every.repeat` to run the command once.
 `dns://` checks need the resolver as an IP address (`dns://1.1.1.1/example.com`, optionally with a
-port).
+port), and a name to look up: not an IP address or `localhost`, which need no resolver.
 
 ## Status
 
-Set `stats.port` (the examples use 42080) and `upd` serves statistics as JSON at `http://<ip>:<port>/stats.json`, on all interfaces and without authentication. With `reports = ["10s", "15m", "1h", "24h", "168h"]` it looks like this:
+Set `stats.port` (the example uses 8080) and `upd` serves statistics as JSON at `http://<ip>:<port>/stats.json`, on all interfaces and without authentication. With `reports = ["10s", "15m", "1h", "24h", "168h"]` it looks like this:
 
 ```json
 {
@@ -96,7 +96,7 @@ Set `stats.port` (the examples use 42080) and `upd` serves statistics as JSON at
       "failureRate": "0.000 %"
     },
     {
-      "period": "24h",
+      "period": "1d",
       "coverage": "12h 33m 23s",
       "availability": "100.000 %",
       "downTime": "0s",
@@ -105,7 +105,7 @@ Set `stats.port` (the examples use 42080) and `upd` serves statistics as JSON at
       "failureRate": "0.000 %"
     },
     {
-      "period": "168h",
+      "period": "7d",
       "coverage": "12h 33m 23s",
       "availability": "100.000 %",
       "downTime": "0s",
@@ -150,7 +150,8 @@ few behaviours changed. Read this before upgrading an existing setup.
 - `${VAR}` is expanded inside string values only, so a number such as `port = ${PORT}` can no
   longer come from a variable, and comments are no longer expanded.
 - `dns://` checks need the resolver as an IP address: `dns://1.1.1.1/example.com`, not
-  `dns://dns.google/example.com`. A hostname in `http://` and `tcp://` checks is fine.
+  `dns://dns.google/example.com`. The name to look up cannot be an IP address or `localhost`. A
+  hostname in `http://` and `tcp://` checks is fine.
 - `exec` and `stopExec` are checked when the file is loaded, so an empty or badly quoted command
   fails at startup, not at the first outage.
 - `logLevel` also accepts `error` and `trace`. With `--debug`, debug output wins over `logLevel`.
@@ -164,7 +165,9 @@ few behaviours changed. Read this before upgrading an existing setup.
 - A reload (`SIGHUP`) that finds an invalid file keeps the running configuration and logs the
   error. 4.x exited.
 - HTTP checks do not follow redirects: any response means the connection works. 4.x followed them.
-- A down-action command runs in its own process group, and anything it started is killed with it.
+- A down-action command runs in its own process group, and anything it started is killed with it:
+  when the connection comes back, before the next run, and when `upd` stops or reloads. That
+  includes background processes left by a command that has already exited.
 - Statistics are computed from time buckets (`stats.buckets`), so figures can differ slightly from
   4.x. `generatedAt` is now UTC with milliseconds. The JSON field names are unchanged.
 - The log format changed from `time=… level=INFO msg="…" component=…` to

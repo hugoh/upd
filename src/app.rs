@@ -7,6 +7,7 @@ use anyhow::Context;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{error, info};
 
 use crate::config::Settings;
@@ -17,6 +18,14 @@ use crate::stats::shared::Shared;
 use crate::stats::status::Status;
 use crate::telemetry::Telemetry;
 use crate::version::VERSION;
+
+/// Loads the configuration, and builds what its checks need.
+fn load(config_path: &Path) -> anyhow::Result<(Settings, Prober)> {
+    let settings = Settings::load(config_path)?;
+    let prober = Prober::new(VERSION, settings.checks.uses_https())
+        .context("cannot build the HTTP client")?;
+    Ok((settings, prober))
+}
 
 /// Runs until `shutdown` is cancelled, reloading the configuration at each message on `reloads`.
 ///
@@ -32,12 +41,16 @@ pub async fn supervise(
     shutdown: CancellationToken,
     mut reloads: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
-    let settings = Settings::load(config_path).context("cannot configure app")?;
+    let (settings, prober) = load(config_path).context("cannot configure app")?;
     telemetry.apply(settings.log_level);
 
     let status = Shared::new(Status::new(Instant::now()));
-    let prober = Prober::new(VERSION).context("cannot build the HTTP client")?;
-    let mut generation = Generation::start(settings, &status, &prober, &shutdown);
+    // Stop commands may outlive the generation that started them, so a reload need not wait.
+    let stops = TaskTracker::new();
+    let start = |settings, prober, owed_stop| {
+        Generation::start(settings, prober, &status, &stops, owed_stop, &shutdown)
+    };
+    let mut generation = start(settings, prober, None);
     let mut reloads_open = true;
 
     loop {
@@ -55,13 +68,13 @@ pub async fn supervise(
                     continue;
                 }
                 info!("reloading configuration");
-                match Settings::load(config_path) {
-                    Ok(settings) => {
-                        generation.stop().await;
+                match load(config_path) {
+                    Ok((settings, prober)) => {
+                        let owed_stop = generation.stop().await;
                         telemetry.apply(settings.log_level);
-                        generation = Generation::start(settings, &status, &prober, &shutdown);
+                        generation = start(settings, prober, owed_stop);
                     }
-                    Err(err) => error!(%err, "cannot reload configuration; keeping the current one"),
+                    Err(err) => error!(err = %format!("{err:#}"), "cannot reload configuration; keeping the current one"),
                 }
             }
         }
@@ -69,27 +82,34 @@ pub async fn supervise(
 
     info!("shutting down");
     generation.stop().await;
+    stops.close();
+    stops.wait().await;
     Ok(())
 }
 
 /// The monitor and stats server for one configuration.
 struct Generation {
     cancel: CancellationToken,
-    join: Option<JoinHandle<()>>,
+    /// Ends with the stop command that is still owed, if any.
+    join: Option<JoinHandle<Option<u32>>>,
 }
 
 impl Generation {
     fn start(
         settings: Settings,
+        prober: Prober,
         status: &Shared,
-        prober: &Prober,
+        stops: &TaskTracker,
+        owed_stop: Option<u32>,
         parent: &CancellationToken,
     ) -> Self {
         let cancel = parent.child_token();
         let join = tokio::spawn(run_generation(
             settings,
+            prober,
             status.clone(),
-            prober.clone(),
+            stops.clone(),
+            owed_stop,
             cancel.clone(),
         ));
         Self {
@@ -106,27 +126,29 @@ impl Generation {
         let result = join.await;
         self.join = None;
         match result {
-            Ok(()) => anyhow::anyhow!("the monitor stopped unexpectedly"),
+            Ok(_) => anyhow::anyhow!("the monitor stopped unexpectedly"),
             Err(err) => anyhow::anyhow!("the monitor failed: {err}"),
         }
     }
 
-    async fn stop(mut self) {
+    /// Returns the stop command that is still owed, if any, for the next generation.
+    async fn stop(mut self) -> Option<u32> {
         self.cancel.cancel();
-        if let Some(join) = self.join.take()
-            && let Err(err) = join.await
-        {
+        self.join.take()?.await.unwrap_or_else(|err| {
             error!(%err, "monitor task failed");
-        }
+            None
+        })
     }
 }
 
 async fn run_generation(
     settings: Settings,
-    status: Shared,
     prober: Prober,
+    status: Shared,
+    stops: TaskTracker,
+    owed_stop: Option<u32>,
     cancel: CancellationToken,
-) {
+) -> Option<u32> {
     status.lock().configure(
         &settings.stats.reports,
         settings.stats.buckets,
@@ -149,20 +171,21 @@ async fn run_generation(
         },
     };
 
-    Monitor::new(
+    let owed_stop = Monitor::new(
         settings.checks,
         settings.delays,
         settings.down_action,
         prober,
         status,
     )
-    .run(cancel.clone())
+    .run(cancel.clone(), stops, owed_stop)
     .await;
 
     cancel.cancel();
     if let Some(server) = server {
         let _ = server.await;
     }
+    owed_stop
 }
 
 #[cfg(test)]
@@ -377,7 +400,7 @@ mod tests {
         };
         let mut finished = Generation {
             cancel: CancellationToken::new(),
-            join: Some(tokio::spawn(async {})),
+            join: Some(tokio::spawn(async { None })),
         };
 
         assert!(panicked.died().await.to_string().contains("failed"));
@@ -399,7 +422,10 @@ mod tests {
             cancel: cancel.clone(),
             join: Some(tokio::spawn({
                 let cancel = cancel.clone();
-                async move { cancel.cancelled().await }
+                async move {
+                    cancel.cancelled().await;
+                    None
+                }
             })),
         };
 

@@ -156,6 +156,7 @@ impl Ring {
 pub struct Tracker {
     origin: Instant,
     rings: Vec<Ring>,
+    first_round: Option<Instant>,
     /// When the last round ran and what it found: the state that held until the next round.
     last_round: Option<(Instant, bool)>,
 }
@@ -169,6 +170,7 @@ impl Tracker {
                 .iter()
                 .map(|period| Ring::new(*period, config))
                 .collect(),
+            first_round: None,
             last_round: None,
         }
     }
@@ -185,6 +187,7 @@ impl Tracker {
 
     /// Counts the time since the previous round as spent in the state that round found.
     pub fn record_round(&mut self, up: bool, now: Instant) {
+        self.first_round.get_or_insert(now);
         let Some((previous, was_up)) = self.last_round.replace((now, up)) else {
             return;
         };
@@ -201,6 +204,15 @@ impl Tracker {
                 };
                 *spent = spent.saturating_add(elapsed_ms);
             });
+        }
+    }
+
+    /// How long the connection has been watched: from the first round to the last.
+    #[must_use]
+    pub fn watched(&self) -> Duration {
+        match (self.first_round, self.last_round) {
+            (Some(first), Some((last, _))) => last.saturating_duration_since(first),
+            _ => Duration::ZERO,
         }
     }
 

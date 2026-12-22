@@ -43,26 +43,34 @@ binary on the Tokio runtime.
 - The **down action** is its own task with a `CancellationToken`. Stopping it kills the running
   command and then, when the connection came back, runs `stopExec` in the same task, so the stop
   command always runs after the loop has quiesced. The monitor stops it in a tracked background
-  task so a slow `stopExec` does not delay the next check. Shutdown and reload abandon it
-  instead, which skips `stopExec`.
+  task so a slow `stopExec` delays neither the next check nor a reload; shutdown waits for it.
+  Shutdown and reload abandon it instead, which skips `stopExec`.
 - **Reload.** `supervise` keeps the `Status` across reloads, so history survives; the new
   generation starts with an unknown link state, so a down connection restarts its down action. The
-  old down action is killed without running `stopExec`, since the connection has not come back. A
-  config that fails to load on reload is logged and ignored.
+  old down action is killed without running `stopExec`, since the connection has not come back. If
+  its command had run, the new generation owes the `stopExec` and runs it when the connection
+  returns, even if its own command never ran. A config that fails to load on reload is logged and
+  ignored.
 - **A monitor that dies** (a panic) makes `supervise` return an error, so the process exits and a
   service manager can restart it.
 - **The stats server** drops clients that are slow to send their request (`stats.readTimeout`,
-  3 s by default) and gives requests in flight 5 s on shutdown before cutting them off.
+  3 s by default) and gives requests in flight 5 s on shutdown before cutting them off. It serves
+  at most 64 connections at a time and pauses for a second when it cannot accept one, so its
+  clients cannot take the file descriptors that the probes need.
 - **Name lookups** for `http://` and `tcp://` probes go through `hickory-resolver` with the system
   DNS settings, not `getaddrinfo`, so a lookup that hangs while the network is down is cancelled
-  with its probe instead of holding a thread.
+  with its probe instead of holding a thread. The settings are read again when `/etc/resolv.conf`
+  changes. A `tcp://` probe starts on the next address of a host when one is slow to connect.
+- **CA certificates** are only required when there is an `https://` check. Missing ones are then an
+  error at startup (or a refused reload), not a check that always fails.
 - Backoff delays come from `backon`'s `ExponentialBuilder`, used as a plain iterator.
 
 ## Choices
 
 - **Process groups by hand, not `process-wrap`.** A down-action command starts in its own process
   group (`process_group(0)`) and is killed with `rustix::process::kill_process_group`, so anything
-  a wrapper script started dies with it. `process-wrap` would do the same with
+  a wrapper script started dies with it. A command that exits is left unreaped until its group is
+  killed, which keeps its process ID, and so the group's, from being reused in the meantime. `process-wrap` would do the same with
   `ProcessGroup::leader()` and `KillOnDrop`, and I tried it: the tests pass and `down_action.rs`
   loses about 9 lines and its `cfg(unix)` gating. Its `wait()` also reaps leftover members of the
   group, and with its `job-object` feature it would cover Windows. Against that, it adds four

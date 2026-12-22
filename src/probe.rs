@@ -1,14 +1,15 @@
 //! Runs one probe: an HTTP request, a TCP connection or a DNS lookup.
 
-use std::time::{Duration, Instant};
-
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 
 use crate::probe_spec::{ProbeSpec, Scheme};
 
@@ -46,35 +47,90 @@ impl Outcome {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ProberError {
-    #[error("cannot build the HTTP client: {0}")]
-    Client(#[from] reqwest::Error),
-    #[error("cannot read the system DNS configuration: {0}")]
-    Resolver(String),
-}
+/// The file whose changes mean that the system's DNS settings changed.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// How long an address gets to accept a connection before the next one is tried alongside it.
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
 /// Looks host names up with the system's DNS settings, without the blocking threads of
 /// `getaddrinfo`: a lookup that hangs while the network is down is dropped with its probe.
+///
+/// The settings are read at the first lookup and again whenever they change, since they often do
+/// when the network goes away and comes back.
 #[derive(Clone)]
-struct SystemResolver(Arc<TokioResolver>);
+struct SystemResolver {
+    resolv_conf: PathBuf,
+    current: Arc<Mutex<Option<Loaded>>>,
+}
+
+/// A resolver, and the text of the settings it was made from.
+struct Loaded {
+    text: Vec<u8>,
+    resolver: Arc<TokioResolver>,
+}
 
 impl SystemResolver {
-    fn new() -> Result<Self, ProberError> {
-        let resolver = TokioResolver::builder_tokio()
-            .and_then(hickory_resolver::ResolverBuilder::build)
-            .map_err(|err| ProberError::Resolver(err.to_string()))?;
-        Ok(Self(Arc::new(resolver)))
+    fn new(resolv_conf: PathBuf) -> Self {
+        Self {
+            resolv_conf,
+            current: Arc::default(),
+        }
+    }
+
+    /// The resolver for the present settings, or the last usable ones if those cannot be used:
+    /// the file may be caught while it is being rewritten.
+    fn current(&self) -> Result<Arc<TokioResolver>, String> {
+        let text = std::fs::read(&self.resolv_conf);
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Ok(text), Some(loaded)) = (&text, &*current)
+            && *text == loaded.text
+        {
+            return Ok(Arc::clone(&loaded.resolver));
+        }
+
+        let loaded = text
+            .map_err(|err| err.to_string())
+            .and_then(|text| {
+                let resolver = system_resolver(&text)?;
+                Ok(Loaded {
+                    text,
+                    resolver: Arc::new(resolver),
+                })
+            })
+            .map_err(|err| format!("cannot read the system DNS configuration: {err}"));
+        match (loaded, &*current) {
+            (Ok(loaded), _) => Ok(Arc::clone(&current.insert(loaded).resolver)),
+            (Err(_), Some(previous)) => Ok(Arc::clone(&previous.resolver)),
+            (Err(err), None) => Err(err),
+        }
     }
 
     async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, String> {
-        let answer = self
-            .0
+        let resolver = self.current()?;
+        let answer = resolver
             .lookup_ip(host)
             .await
             .map_err(|err| err.to_string())?;
         Ok(answer.iter().collect())
     }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn system_resolver(resolv_conf: &[u8]) -> Result<TokioResolver, String> {
+    let (config, options) = hickory_resolver::system_conf::parse_resolv_conf(resolv_conf)
+        .map_err(|err| err.to_string())?;
+    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(options)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+/// macOS keeps its settings elsewhere, and rewrites `resolv.conf` when they change.
+#[cfg(target_vendor = "apple")]
+fn system_resolver(_resolv_conf: &[u8]) -> Result<TokioResolver, String> {
+    TokioResolver::builder_tokio()
+        .and_then(hickory_resolver::ResolverBuilder::build)
+        .map_err(|err| err.to_string())
 }
 
 impl reqwest::dns::Resolve for SystemResolver {
@@ -101,18 +157,26 @@ pub struct Prober {
 }
 
 impl Prober {
+    /// `https` says whether there are `https://` probes to run. Without any, a system that has no
+    /// CA certificates will do.
+    ///
     /// # Errors
     ///
-    /// Fails if the HTTP client cannot be built or the system DNS settings cannot be read.
-    pub fn new(version: &str) -> Result<Self, ProberError> {
+    /// Fails if the HTTP client cannot be built.
+    pub fn new(version: &str, https: bool) -> Result<Self, reqwest::Error> {
         crate::tls::init();
-        let resolver = SystemResolver::new()?;
-        let client = reqwest::Client::builder()
-            .user_agent(format!("upd/{version}"))
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .dns_resolver(Arc::new(resolver.clone()))
-            .build()?;
+        let resolver = SystemResolver::new(RESOLV_CONF.into());
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(format!("upd/{version}"))
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .dns_resolver(Arc::new(resolver.clone()))
+        };
+        let client = match builder().build() {
+            Err(_) if !https => builder().tls_certs_only([]).build()?,
+            built => built?,
+        };
         Ok(Self { client, resolver })
     }
 
@@ -145,7 +209,7 @@ impl Prober {
                 Ok(response.status().to_string())
             }
             ProbeSpec::Tcp { host, port } => {
-                let stream = self.connect(host, *port, &spec.target()).await?;
+                let stream = self.connect(host, *port, &spec.target(), timeout).await?;
                 Ok(stream
                     .local_addr()
                     .map_or_else(|_| String::new(), |addr| addr.to_string()))
@@ -156,8 +220,14 @@ impl Prober {
 }
 
 impl Prober {
-    /// Connects to the first address of `host` that accepts.
-    async fn connect(&self, host: &str, port: u16, target: &str) -> Result<TcpStream, ProbeError> {
+    /// Connects to whichever address of `host` accepts first.
+    async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<TcpStream, ProbeError> {
         let addresses = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => self
@@ -170,17 +240,41 @@ impl Prober {
                 })?,
         };
 
-        let mut failure = None;
-        for ip in addresses {
-            match TcpStream::connect((ip, port)).await {
-                Ok(stream) => return Ok(stream),
-                Err(source) => failure = Some(source),
-            }
+        let addresses = addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        connect_any(addresses, timeout)
+            .await
+            .map_err(|source| ProbeError::Connect {
+                target: target.to_owned(),
+                source,
+            })
+    }
+}
+
+/// Tries the addresses in order, starting on the next when one fails or is slow to answer, so an
+/// address that never answers (IPv6 without a working route, say) does not use up `timeout`.
+async fn connect_any(addresses: Vec<SocketAddr>, timeout: Duration) -> std::io::Result<TcpStream> {
+    let shares = u32::try_from(addresses.len() + 1).unwrap_or(u32::MAX);
+    let stagger = CONNECT_STAGGER.min(timeout / shares);
+    let mut waiting = addresses.into_iter();
+    let mut attempts = JoinSet::new();
+    let mut failure = std::io::ErrorKind::NotFound.into();
+
+    loop {
+        if let Some(address) = waiting.next() {
+            attempts.spawn(TcpStream::connect(address));
         }
-        Err(ProbeError::Connect {
-            target: target.to_owned(),
-            source: failure.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()),
-        })
+        tokio::select! {
+            finished = attempts.join_next() => match finished {
+                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Err(err))) => failure = err,
+                Some(Err(err)) => failure = err.into(),
+                None => return Err(failure),
+            },
+            () = tokio::time::sleep(stagger), if waiting.len() > 0 => {}
+        }
     }
 }
 
@@ -229,7 +323,68 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(2);
 
     fn prober() -> Prober {
-        Prober::new("test").unwrap()
+        Prober::new("test", false).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_resolver_follows_changes_to_the_dns_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        let resolver = SystemResolver::new(path.clone());
+        assert!(resolver.current().is_err(), "there are no settings yet");
+
+        std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
+        let first = resolver.current().unwrap();
+        assert!(Arc::ptr_eq(&first, &resolver.current().unwrap()));
+
+        std::fs::write(&path, "nameserver 192.0.2.2\n").unwrap();
+        let second = resolver.current().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "the settings changed");
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(Arc::ptr_eq(&second, &resolver.current().unwrap()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_that_never_answers_does_not_hide_one_that_does() {
+        // Once its queue is full, a listener that never accepts leaves connections hanging.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = socket.listen(1).unwrap();
+        let silent = full.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(stream) =
+            tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(silent)).await
+        {
+            queued.push(stream.unwrap());
+        }
+        let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = open.local_addr().map(|addr| (open, addr)).unwrap();
+
+        for timeout in [TIMEOUT, Duration::from_millis(200)] {
+            let stream =
+                tokio::time::timeout(timeout, connect_any(vec![silent, open.1], timeout)).await;
+
+            assert_eq!(stream.unwrap().unwrap().peer_addr().unwrap(), open.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn connecting_fails_when_every_address_does() {
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let refused = connect_any(vec![closed, closed], TIMEOUT).await;
+
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        assert!(connect_any(vec![], TIMEOUT).await.is_err());
     }
 
     async fn http_server(response: &'static str) -> std::net::SocketAddr {

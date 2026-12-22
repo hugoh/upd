@@ -337,3 +337,208 @@ fn runs_the_down_action_while_down_and_leaves_the_stop_command_for_recovery() {
     assert!(wait_for_exit(&mut child).success());
     assert!(!stop.exists(), "the connection never came back");
 }
+
+/// Starts upd with its log in a file, so tests can read it.
+fn spawn_logging(mut command: Command, config_path: &Path, log: &Path) -> Child {
+    command
+        .arg("-c")
+        .arg(config_path)
+        .stderr(std::fs::File::create(log).unwrap())
+        .spawn()
+        .unwrap()
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn process_runs(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn what_an_exited_command_left_behind_is_killed_and_its_failure_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let (pid_file, log) = (dir.path().join("pid"), dir.path().join("log"));
+    let down_action = format!(
+        r#"
+        [downAction]
+        exec = "sh -c 'sleep 60 & echo $! > {}; echo oops >&2; exit 3'"
+        "#,
+        pid_file.display()
+    );
+    std::fs::write(&path, config(free_port(), free_port(), &down_action)).unwrap();
+    let mut child = spawn_logging(Command::new(BIN), &path, &log);
+
+    let pid = wait_for("the background process", || {
+        Some(read(&pid_file).trim().to_owned()).filter(|pid| !pid.is_empty())
+    });
+    wait_for("the failure to be logged", || {
+        let log = read(&log);
+        (log.contains("exit status: 3") && log.contains("oops")).then_some(())
+    });
+    assert!(process_runs(&pid), "it lives as long as the outage");
+
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+    wait_for("the background process to die", || {
+        (!process_runs(&pid)).then_some(())
+    });
+}
+
+#[test]
+fn the_stop_command_runs_on_recovery_even_when_a_reload_came_in_between() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let (exec, stop) = (dir.path().join("exec"), dir.path().join("stop"));
+    let (target, stats) = (free_port(), free_port());
+    let write = |after: &str| {
+        let down_action = format!(
+            r#"
+            [downAction]
+            exec = "sh -c 'echo run >> {}'"
+            stopExec = "sh -c 'echo stop >> {}'"
+            [downAction.every]
+            after = "{after}"
+            "#,
+            exec.display(),
+            stop.display()
+        );
+        std::fs::write(&path, config(target, stats, &down_action)).unwrap();
+    };
+    write("10ms");
+    let log = dir.path().join("log");
+    let mut child = spawn_logging(Command::new(BIN), &path, &log);
+    wait_for("the command to run", || exec.exists().then_some(()));
+
+    write("60s");
+    signal(&child, "HUP");
+    wait_for("the reload", || {
+        (read(&log).matches("status changed up=false").count() == 2).then_some(())
+    });
+    assert!(!stop.exists(), "the connection has not come back yet");
+    let _target = TcpListener::bind(("127.0.0.1", target)).unwrap();
+
+    wait_for("the stop command", || stop.exists().then_some(()));
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+    assert_eq!(read(&stop), "stop\n", "it runs once");
+}
+
+#[test]
+fn a_slow_stop_command_does_not_hold_up_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let (exec, stopped) = (dir.path().join("exec"), dir.path().join("stopped"));
+    let (target, stats) = (free_port(), free_port());
+    let down_action = format!(
+        r#"
+        [downAction]
+        exec = "touch {}"
+        stopExec = "sh -c 'sleep 3; touch {}'"
+        "#,
+        exec.display(),
+        stopped.display()
+    );
+    std::fs::write(&path, config(target, stats, &down_action)).unwrap();
+    let mut child = spawn(&path);
+    wait_for("the command to run", || exec.exists().then_some(()));
+    let _target = TcpListener::bind(("127.0.0.1", target)).unwrap();
+    wait_for("recovery", || {
+        fetch(stats).filter(|json| json["isUp"] == true)
+    });
+
+    std::fs::write(
+        &path,
+        config(target, stats, &down_action).replace("[\"10s\"]", "[\"10s\", \"1h\"]"),
+    )
+    .unwrap();
+    signal(&child, "HUP");
+    wait_for("the new report period", || {
+        fetch(stats).filter(|json| json["reports"].as_array().is_some_and(|r| r.len() == 2))
+    });
+
+    assert!(!stopped.exists(), "the reload waited for the stop command");
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+    assert!(stopped.exists(), "shutdown lets the stop command finish");
+}
+
+/// Runs upd where no CA certificate can be found, checking `target`.
+#[cfg(target_os = "linux")]
+fn without_ca_certificates(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .env("SSL_CERT_FILE", dir.join("none.pem"))
+        .env("SSL_CERT_DIR", dir.join("none"));
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ca_certificates_are_only_needed_for_https_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let log = dir.path().join("log");
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stats = free_port();
+    let settings = config(target.local_addr().unwrap().port(), stats, "");
+    std::fs::write(&path, &settings).unwrap();
+    let mut child = spawn_logging(without_ca_certificates(dir.path()), &path, &log);
+
+    wait_for("the stats", || {
+        assert!(child.try_wait().unwrap().is_none(), "{}", read(&log));
+        fetch(stats).filter(|json| json["isUp"] == true)
+    });
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+
+    std::fs::write(&path, settings.replace("tcp://", "https://")).unwrap();
+    let mut child = spawn_logging(without_ca_certificates(dir.path()), &path, &log);
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+    assert!(read(&log).contains("CA certificates"), "{}", read(&log));
+}
+
+#[test]
+fn a_crowd_of_stats_clients_does_not_make_the_connection_look_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let log = dir.path().join("log");
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stats = free_port();
+    std::fs::write(
+        &path,
+        config(
+            target.local_addr().unwrap().port(),
+            stats,
+            "readTimeout = \"60s\"",
+        ),
+    )
+    .unwrap();
+    std::thread::spawn(move || for _ in target.incoming() {});
+    let mut command = Command::new("sh");
+    command.args(["-c", "ulimit -n 128; exec \"$0\" \"$@\"", BIN]);
+    let mut child = spawn_logging(command, &path, &log);
+    wait_for("the stats", || {
+        fetch(stats).filter(|json| json["isUp"] == true)
+    });
+
+    let crowd: Vec<_> = (0..200)
+        .filter_map(|_| {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], stats));
+            TcpStream::connect_timeout(&address, Duration::from_millis(200)).ok()
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+
+    assert!(crowd.len() > 128);
+    assert!(!read(&log).contains("up=false"), "a probe was starved");
+    drop(crowd);
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+}

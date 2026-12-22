@@ -71,4 +71,4 @@ added). Run it with `dry_run` first to rehearse. A stable release can only be di
 
 ## Test Coverage
 
-The threshold is the `--fail-under-lines` value in `mise-tasks/coverage`.
+The threshold is `COVERAGE_MIN_LINES` in `.config/mise/conf.d/coverage.toml`.

@@ -40,9 +40,19 @@ impl Monitor {
 
     /// Runs until `cancel` is cancelled, then ends the down action without its stop command:
     /// that one is for the connection coming back, which has not happened.
-    pub async fn run(self, cancel: CancellationToken) {
-        let mut state = State::default();
-        let stops = TaskTracker::new();
+    ///
+    /// Stop commands run as tasks on `stops`, and may outlive the monitor. Returns the stop
+    /// command that is still owed, if any, to pass as `owed_stop` to the monitor that takes over.
+    pub async fn run(
+        self,
+        cancel: CancellationToken,
+        stops: TaskTracker,
+        owed_stop: Option<u32>,
+    ) -> Option<u32> {
+        let mut state = State {
+            owed_stop,
+            ..State::default()
+        };
 
         loop {
             let round = run_round(&self.prober, &self.checks, &cancel, |outcome| {
@@ -66,11 +76,10 @@ impl Monitor {
         }
 
         debug!("monitor loop stopping");
-        if let Some(handle) = state.down.take() {
-            stops.spawn(handle.abandon());
+        match state.down.take() {
+            Some(handle) => handle.abandon().await,
+            None => state.owed_stop,
         }
-        stops.close();
-        stops.wait().await;
     }
 
     fn observe(&self, outcome: &Outcome) {
@@ -112,15 +121,20 @@ impl Monitor {
 
     fn on_change(&self, state: &mut State, up: bool, stops: &TaskTracker) {
         let Some(action) = &self.down_action else {
+            if up {
+                state.owed_stop = None;
+            }
             return;
         };
         if up {
             // The stop command may run for a while and must not hold up the next check.
             if let Some(handle) = state.down.take() {
                 stops.spawn(handle.stop());
+            } else if let Some(iteration) = state.owed_stop.take() {
+                stops.spawn(action.clone().run_stop(iteration));
             }
         } else if state.down.is_none() {
-            state.down = Some(action.start());
+            state.down = Some(action.start(state.owed_stop.take()));
         }
     }
 }
@@ -130,6 +144,8 @@ struct State {
     /// `None` until the first round, which always counts as a change.
     link: Option<bool>,
     down: Option<DownActionHandle>,
+    /// The stop command left to run by a monitor that this one replaced, until the first change.
+    owed_stop: Option<u32>,
 }
 
 #[cfg(test)]
@@ -218,10 +234,19 @@ mod tests {
     struct Fixture {
         status: Shared,
         cancel: CancellationToken,
-        join: JoinHandle<()>,
+        stops: TaskTracker,
+        join: JoinHandle<Option<u32>>,
     }
 
     fn start(target: SocketAddr, down_action: Option<DownAction>) -> Fixture {
+        start_owing(target, down_action, None)
+    }
+
+    fn start_owing(
+        target: SocketAddr,
+        down_action: Option<DownAction>,
+        owed_stop: Option<u32>,
+    ) -> Fixture {
         let status = Shared::new(Status::new(Instant::now()));
         status.lock().configure(
             &[Duration::from_secs(60)],
@@ -239,22 +264,27 @@ mod tests {
                 down: ms(20),
             },
             down_action,
-            Prober::new("test").unwrap(),
+            Prober::new("test", false).unwrap(),
             status.clone(),
         );
         let cancel = CancellationToken::new();
-        let join = tokio::spawn(monitor.run(cancel.clone()));
+        let stops = TaskTracker::new();
+        let join = tokio::spawn(monitor.run(cancel.clone(), stops.clone(), owed_stop));
         Fixture {
             status,
             cancel,
+            stops,
             join,
         }
     }
 
     impl Fixture {
-        async fn stop(self) {
+        async fn stop(self) -> Option<u32> {
             self.cancel.cancel();
-            self.join.await.unwrap();
+            let owed_stop = self.join.await.unwrap();
+            self.stops.close();
+            self.stops.wait().await;
+            owed_stop
         }
 
         fn report(&self) -> crate::stats::status::Report {
@@ -365,9 +395,26 @@ mod tests {
         );
         eventually("the action to run", || lines(&exec) == ["run0"]).await;
 
-        fixture.stop().await;
+        let owed_stop = fixture.stop().await;
 
         assert!(lines(&stop).is_empty(), "the connection did not come back");
+        assert_eq!(owed_stop, Some(0), "left to the next monitor");
+    }
+
+    #[tokio::test]
+    async fn an_owed_stop_command_runs_when_the_first_round_finds_the_connection_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exec, stop) = (dir.path().join("exec"), dir.path().join("stop"));
+        let fixture = start_owing(
+            Switch::new(true).await.addr,
+            Some(down_action(dir.path(), None)),
+            Some(3),
+        );
+        eventually("the stop command to run", || lines(&stop) == ["stop3"]).await;
+
+        assert_eq!(fixture.stop().await, None);
+        assert!(lines(&exec).is_empty());
+        assert_eq!(lines(&stop).len(), 1);
     }
 
     #[tokio::test]

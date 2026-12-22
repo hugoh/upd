@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::probe::{Outcome, Prober};
-use crate::probe_spec::ProbeSpec;
+use crate::probe_spec::{ProbeSpec, Scheme};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckList {
@@ -18,6 +18,15 @@ pub struct CheckList {
 }
 
 impl CheckList {
+    /// Whether any probe needs TLS, and so the system's CA certificates.
+    #[must_use]
+    pub fn uses_https(&self) -> bool {
+        self.ordered
+            .iter()
+            .chain(&self.shuffled)
+            .any(|spec| spec.scheme() == Scheme::Https)
+    }
+
     /// The probes in the order this round should try them.
     #[must_use]
     pub fn plan(&self) -> Vec<&ProbeSpec> {
@@ -84,8 +93,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn https_is_noticed_in_either_list() {
+        let https = || vec![ProbeSpec::parse("https://example.com/").unwrap()];
+
+        assert!(list(https(), vec![]).uses_https());
+        assert!(list(vec![tcp(1)], https()).uses_https());
+        assert!(!list(vec![tcp(1)], vec![]).uses_https());
+    }
+
     fn prober() -> Prober {
-        Prober::new("test").unwrap()
+        Prober::new("test", false).unwrap()
     }
 
     #[test]
