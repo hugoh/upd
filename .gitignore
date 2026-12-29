@@ -8,3 +8,6 @@ crap-baseline.json
 .env
 .task/
 *.log
+
+# Trunk caches, no longer used
+.trunk/
