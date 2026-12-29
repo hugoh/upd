@@ -10,7 +10,6 @@ include = ["/src", "/Cargo.lock", "/LICENSE", "/README.md"]
 
 [dependencies]
 anyhow = "1.0.104"
-backon = { version = "1.6.0", default-features = false, features = ["std"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 fastrand = "2.5.0"
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }

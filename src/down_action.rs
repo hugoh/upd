@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, Command as Process};
@@ -22,7 +21,6 @@ use crate::stats::status::DownActionStatus;
 
 /// How long the stop command may run.
 pub const STOP_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
-const BACKOFF_FACTOR: f32 = 1.5;
 const STDERR_CAP: usize = 8 * 1024;
 /// How long to wait for the rest of an exited command's stderr before logging it.
 const STDERR_GRACE: Duration = Duration::from_millis(200);
@@ -42,15 +40,10 @@ pub struct DownAction {
 
 /// The waits between runs: `repeat`, then 1.5 times longer each time, up to `limit`.
 fn schedule(repeat: Duration, limit: Option<Duration>) -> impl Iterator<Item = Duration> {
-    let builder = ExponentialBuilder::new()
-        .with_min_delay(repeat)
-        .with_factor(BACKOFF_FACTOR)
-        .without_max_times();
-    match limit {
-        Some(limit) => builder.with_max_delay(limit),
-        None => builder.without_max_delay(),
-    }
-    .build()
+    let limit = limit.unwrap_or(Duration::MAX);
+    std::iter::successors(Some(repeat.min(limit)), move |wait| {
+        Some((wait.saturating_mul(3) / 2).min(limit))
+    })
 }
 
 /// A running down-action loop.
@@ -403,6 +396,13 @@ mod tests {
 
         assert!(waits.windows(2).all(|pair| pair[1] > pair[0]));
         assert!(waits[7] > secs(60));
+    }
+
+    #[test]
+    fn a_limit_below_the_first_wait_applies_to_it() {
+        let waits: Vec<_> = schedule(secs(10), Some(secs(5))).take(2).collect();
+
+        assert_eq!(waits, [secs(5), secs(5)]);
     }
 
     #[test]

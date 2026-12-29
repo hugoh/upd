@@ -65,7 +65,6 @@ binary on the Tokio runtime.
   changes. A `tcp://` probe starts on the next address of a host when one is slow to connect.
 - **CA certificates** are only required when there is an `https://` check. Missing ones are then an
   error at startup (or a refused reload), not a check that always fails.
-- Backoff delays come from `backon`'s `ExponentialBuilder`, used as a plain iterator.
 
 ## Choices
 
