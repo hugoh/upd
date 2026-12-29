@@ -104,11 +104,15 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 pub struct ServeOptions {
     /// A client that has not sent its request headers by then is disconnected.
     pub read_timeout: Duration,
+    /// A connection is closed after this long, even if the client keeps it busy or never reads.
+    pub connection_limit: Duration,
     /// After `cancel`, requests in flight get this long before their connections are dropped.
     pub shutdown_grace: Duration,
 }
 
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a connection may last on top of the read timeout.
+const CONNECTION_ALLOWANCE: Duration = Duration::from_secs(30);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Clients beyond this many wait to be accepted, so that they cannot use up the file descriptors
@@ -122,6 +126,7 @@ impl ServeOptions {
     pub fn new(read_timeout: Duration) -> Self {
         Self {
             read_timeout,
+            connection_limit: read_timeout.saturating_add(CONNECTION_ALLOWANCE),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
         }
     }
@@ -154,7 +159,12 @@ pub async fn serve(
                         hard_stop.clone(),
                     );
                     connections.spawn(async move {
-                        connection.await;
+                        if tokio::time::timeout(options.connection_limit, connection)
+                            .await
+                            .is_err()
+                        {
+                            debug!("closing a stats connection that lasted too long");
+                        }
                         drop(slot);
                     });
                 }
@@ -286,6 +296,7 @@ mod tests {
 
     const OPTIONS: ServeOptions = ServeOptions {
         read_timeout: Duration::from_millis(200),
+        connection_limit: Duration::from_secs(1),
         shutdown_grace: Duration::from_millis(300),
     };
 
@@ -355,6 +366,23 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut buf)).await;
 
         assert!(closed.is_ok(), "the connection should have been closed");
+        running.stop_within(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_reads_its_replies_is_disconnected() {
+        let running = start().await;
+        let mut deaf = TcpStream::connect(("127.0.0.1", running.port))
+            .await
+            .unwrap();
+        let requests = b"GET /stats.json HTTP/1.1\r\nhost: x\r\n\r\n".repeat(500);
+
+        let refused = tokio::time::timeout(Duration::from_secs(5), async {
+            while deaf.write_all(&requests).await.is_ok() {}
+        })
+        .await;
+
+        assert!(refused.is_ok(), "the connection should have been closed");
         running.stop_within(Duration::from_secs(5)).await;
     }
 

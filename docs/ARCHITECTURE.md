@@ -56,7 +56,7 @@ binary on the Tokio runtime.
 - **A monitor that dies** (a panic) makes `supervise` return an error, so the process exits and a
   service manager can restart it.
 - **The stats server** drops clients that are slow to send their request (`stats.readTimeout`,
-  3 s by default) and gives requests in flight 5 s on shutdown before cutting them off. It serves
+  3 s by default), closes any connection 30 s after that, and gives requests in flight 5 s on shutdown before cutting them off. It serves
   at most 64 connections at a time and pauses for a second when it cannot accept one, so its
   clients cannot take the file descriptors that the probes need.
 - **Name lookups** for `http://` and `tcp://` probes go through `hickory-resolver` with the system
