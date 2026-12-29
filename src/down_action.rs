@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, Command as Process};
@@ -14,6 +13,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
 use crate::command::Command;
@@ -21,7 +21,6 @@ use crate::stats::status::DownActionStatus;
 
 /// How long the stop command may run.
 pub const STOP_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
-const BACKOFF_FACTOR: f32 = 1.5;
 const STDERR_CAP: usize = 8 * 1024;
 /// How long to wait for the rest of an exited command's stderr before logging it.
 const STDERR_GRACE: Duration = Duration::from_millis(200);
@@ -41,15 +40,10 @@ pub struct DownAction {
 
 /// The waits between runs: `repeat`, then 1.5 times longer each time, up to `limit`.
 fn schedule(repeat: Duration, limit: Option<Duration>) -> impl Iterator<Item = Duration> {
-    let builder = ExponentialBuilder::new()
-        .with_min_delay(repeat)
-        .with_factor(BACKOFF_FACTOR)
-        .without_max_times();
-    match limit {
-        Some(limit) => builder.with_max_delay(limit),
-        None => builder.without_max_delay(),
-    }
-    .build()
+    let limit = limit.unwrap_or(Duration::MAX);
+    std::iter::successors(Some(repeat.min(limit)), move |wait| {
+        Some((wait.saturating_mul(3) / 2).min(limit))
+    })
 }
 
 /// A running down-action loop.
@@ -63,8 +57,8 @@ pub struct DownActionHandle {
 
 impl DownActionHandle {
     #[must_use]
-    pub fn status(&self) -> DownActionStatus {
-        *self.status.borrow()
+    pub fn status(&self) -> watch::Receiver<DownActionStatus> {
+        self.status.clone()
     }
 
     /// Ends the loop, kills the running command, then runs the stop command to completion.
@@ -96,8 +90,12 @@ impl DownAction {
     ///
     /// `owed_stop` is what an [abandoned](DownActionHandle::abandon) loop returned: its command
     /// ran, so the stop command is due even if this loop never gets to run it again.
+    ///
+    /// The command does not run while a task on `stops`, the stop commands of earlier loops, does.
     #[must_use]
-    pub fn start(&self, owed_stop: Option<u32>) -> DownActionHandle {
+    pub fn start(&self, owed_stop: Option<u32>, stops: &TaskTracker) -> DownActionHandle {
+        // Waiting for a tracker to empty needs it closed, which does not keep tasks from joining.
+        stops.close();
         let cancel = CancellationToken::new();
         let skip_stop = Arc::new(AtomicBool::new(false));
         let (sender, status) = watch::channel(DownActionStatus {
@@ -111,6 +109,7 @@ impl DownAction {
             Arc::clone(&skip_stop),
             sender,
             owed_stop,
+            stops.clone(),
         ));
         DownActionHandle {
             cancel,
@@ -126,6 +125,7 @@ impl DownAction {
         skip_stop: Arc<AtomicBool>,
         status: watch::Sender<DownActionStatus>,
         mut owed_stop: Option<u32>,
+        stops: TaskTracker,
     ) -> Option<u32> {
         let mut waits = self
             .repeat
@@ -137,7 +137,10 @@ impl DownAction {
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = tokio::time::sleep(wait) => {}
+                () = async {
+                    tokio::time::sleep(wait).await;
+                    stops.wait().await;
+                } => {}
             }
 
             if let Some(previous) = running.take() {
@@ -396,6 +399,13 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_below_the_first_wait_applies_to_it() {
+        let waits: Vec<_> = schedule(secs(10), Some(secs(5))).take(2).collect();
+
+        assert_eq!(waits, [secs(5), secs(5)]);
+    }
+
+    #[test]
     fn the_schedule_never_ends() {
         assert_eq!(schedule(ms(1), None).take(1000).count(), 1000);
     }
@@ -442,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn repeats_with_an_increasing_iteration_then_runs_the_stop_command() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), Some(ms(20))).start(None);
+        let handle = action(dir.path(), Some(ms(20))).start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(400)).await;
         handle.stop().await;
@@ -459,7 +469,7 @@ mod tests {
     #[tokio::test]
     async fn without_repeat_the_command_runs_once() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), None).start(None);
+        let handle = action(dir.path(), None).start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(300)).await;
         handle.stop().await;
@@ -473,7 +483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.after = secs(60);
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
 
         handle.stop().await;
 
@@ -487,10 +497,10 @@ mod tests {
         let mut down = action(dir.path(), Some(ms(20)));
         down.after = secs(60);
         down.backoff_limit = Some(ms(20));
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
 
         assert_eq!(
-            handle.status(),
+            *handle.status().borrow(),
             DownActionStatus {
                 iteration: 0,
                 sleep_time: secs(60),
@@ -505,10 +515,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.exec = Command::parse("/nonexistent/upd-test-binary").unwrap();
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(100)).await;
-        assert!(handle.status().iteration >= 1);
+        assert!(handle.status().borrow().iteration >= 1);
         handle.stop().await;
 
         assert_eq!(lines(&dir.path().join("stop")).len(), 1);
@@ -521,7 +531,7 @@ mod tests {
         let mut down = action(dir.path(), None);
         down.exec =
             Command::parse(&format!("sh -c 'sleep 1; touch {}'", marker.display())).unwrap();
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(200)).await;
         handle.stop().await;
@@ -533,7 +543,7 @@ mod tests {
     #[tokio::test]
     async fn abandoning_kills_the_command_but_skips_the_stop_command() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = action(dir.path(), Some(ms(20))).start(None);
+        let handle = action(dir.path(), Some(ms(20))).start(None, &TaskTracker::new());
         tokio::time::sleep(ms(150)).await;
 
         let owed_stop = handle.abandon().await;
@@ -549,9 +559,9 @@ mod tests {
         let mut down = action(dir.path(), None);
         down.after = secs(60);
 
-        let owed_stop = down.start(Some(7)).abandon().await;
+        let owed_stop = down.start(Some(7), &TaskTracker::new()).abandon().await;
         assert_eq!(owed_stop, Some(7), "still owed");
-        down.start(owed_stop).stop().await;
+        down.start(owed_stop, &TaskTracker::new()).stop().await;
 
         assert!(lines(&dir.path().join("exec")).is_empty());
         assert_eq!(lines(&dir.path().join("stop")), ["stop7"]);
@@ -565,7 +575,7 @@ mod tests {
         down.stop_exec = Some(
             Command::parse(&format!("sh -c '(sleep 1; touch {}) &'", done.display())).unwrap(),
         );
-        let handle = down.start(Some(0));
+        let handle = down.start(Some(0), &TaskTracker::new());
 
         tokio::time::timeout(ms(800), handle.stop())
             .await
@@ -585,7 +595,7 @@ mod tests {
             pid_file.display()
         ))
         .unwrap();
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_file)
                 && let Ok(pid) = text.trim().parse::<u32>()
@@ -618,13 +628,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut down = action(dir.path(), Some(ms(20)));
         down.backoff_limit = Some(ms(20));
-        let handle = down.start(None);
+        let handle = down.start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(200)).await;
 
-        let status = handle.status();
+        let status = *handle.status().borrow();
         assert!(status.backoff_capped);
         assert_eq!(status.sleep_time, ms(20));
         handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_earlier_stop_command_can_be_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let stops = TaskTracker::new();
+        stops.spawn(std::future::pending::<()>());
+        let handle = action(dir.path(), None).start(None, &stops);
+        tokio::time::sleep(ms(200)).await;
+
+        tokio::time::timeout(secs(1), handle.stop())
+            .await
+            .expect("it does not wait for the earlier one");
+
+        assert!(lines(&dir.path().join("exec")).is_empty());
+        assert!(lines(&dir.path().join("stop")).is_empty());
     }
 }

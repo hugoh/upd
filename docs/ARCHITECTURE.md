@@ -44,7 +44,9 @@ binary on the Tokio runtime.
   command and then, when the connection came back, runs `stopExec` in the same task, so the stop
   command always runs after the loop has quiesced. The monitor stops it in a tracked background
   task so a slow `stopExec` delays neither the next check nor a reload; shutdown waits for it.
-  Shutdown and reload abandon it instead, which skips `stopExec`.
+  Shutdown and reload abandon it instead, which skips `stopExec`. If the connection drops again
+  while a `stopExec` runs, the new down action waits for it to end before running `exec`, so the
+  two never overlap.
 - **Reload.** `supervise` keeps the `Status` across reloads, so history survives; the new
   generation starts with an unknown link state, so a down connection restarts its down action. The
   old down action is killed without running `stopExec`, since the connection has not come back. If
@@ -54,7 +56,7 @@ binary on the Tokio runtime.
 - **A monitor that dies** (a panic) makes `supervise` return an error, so the process exits and a
   service manager can restart it.
 - **The stats server** drops clients that are slow to send their request (`stats.readTimeout`,
-  3 s by default) and gives requests in flight 5 s on shutdown before cutting them off. It serves
+  3 s by default), closes any connection 30 s after that, and gives requests in flight 5 s on shutdown before cutting them off. It serves
   at most 64 connections at a time and pauses for a second when it cannot accept one, so its
   clients cannot take the file descriptors that the probes need.
 - **Name lookups** for `http://` and `tcp://` probes go through `hickory-resolver` with the system
@@ -63,7 +65,6 @@ binary on the Tokio runtime.
   changes. A `tcp://` probe starts on the next address of a host when one is slow to connect.
 - **CA certificates** are only required when there is an `https://` check. Missing ones are then an
   error at startup (or a refused reload), not a check that always fails.
-- Backoff delays come from `backon`'s `ExponentialBuilder`, used as a plain iterator.
 
 ## Choices
 

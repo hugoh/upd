@@ -1,7 +1,7 @@
 //! The HTTP endpoint that serves the statistics as JSON.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -27,17 +27,12 @@ pub const STATS_ROUTE: &str = "/stats.json";
 #[derive(Clone)]
 pub struct StatsService {
     status: Shared,
-    periods: Arc<[Duration]>,
 }
 
 impl StatsService {
-    /// A service reporting on `periods`.
     #[must_use]
-    pub fn new(status: Shared, periods: &[Duration]) -> Self {
-        Self {
-            status,
-            periods: periods.into(),
-        }
+    pub fn new(status: Shared) -> Self {
+        Self { status }
     }
 
     /// The response to `request`: the report for `GET /stats.json`, an error for anything else.
@@ -62,10 +57,10 @@ impl StatsService {
 
     fn report(&self) -> Response<Full<Bytes>> {
         debug!("stats requested");
-        let report =
-            self.status
-                .lock()
-                .report(&self.periods, Instant::now(), SystemTime::now(), VERSION);
+        let report = self
+            .status
+            .lock()
+            .report(Instant::now(), SystemTime::now(), VERSION);
 
         match serde_json::to_string_pretty(&report) {
             Ok(body) => {
@@ -90,13 +85,27 @@ fn plain(status: StatusCode) -> Response<Full<Bytes>> {
     response
 }
 
-/// Listens on all interfaces at `port`.
+/// Listens on all interfaces at `port`, over IPv6 and IPv4, or IPv4 alone where there is no IPv6.
 ///
 /// # Errors
 ///
 /// Fails when the port cannot be bound.
 pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
+    match bind_dual_stack(port) {
+        Err(err) if err.kind() != std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        result => result,
+    }
+}
+
+fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    socket.set_reuseaddr(true)?;
+    // The system default may be to leave IPv4 out.
+    rustix::net::sockopt::set_ipv6_v6only(&socket, false)?;
+    socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// How long connections may take to send a request, and to finish when the server stops.
@@ -104,16 +113,21 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 pub struct ServeOptions {
     /// A client that has not sent its request headers by then is disconnected.
     pub read_timeout: Duration,
+    /// A connection is closed after this long, even if the client keeps it busy or never reads.
+    pub connection_limit: Duration,
     /// After `cancel`, requests in flight get this long before their connections are dropped.
     pub shutdown_grace: Duration,
 }
 
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a connection may last on top of the read timeout.
+const CONNECTION_ALLOWANCE: Duration = Duration::from_secs(30);
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Clients beyond this many wait to be accepted, so that they cannot use up the file descriptors
 /// that the probes need.
 const MAX_CONNECTIONS: usize = 64;
+const LISTEN_BACKLOG: u32 = 1024;
 /// The pause after a connection cannot be accepted, as the next attempt is likely to fail too.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -122,6 +136,7 @@ impl ServeOptions {
     pub fn new(read_timeout: Duration) -> Self {
         Self {
             read_timeout,
+            connection_limit: read_timeout.saturating_add(CONNECTION_ALLOWANCE),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
         }
     }
@@ -154,7 +169,12 @@ pub async fn serve(
                         hard_stop.clone(),
                     );
                     connections.spawn(async move {
-                        connection.await;
+                        if tokio::time::timeout(options.connection_limit, connection)
+                            .await
+                            .is_err()
+                        {
+                            debug!("closing a stats connection that lasted too long");
+                        }
                         drop(slot);
                     });
                 }
@@ -241,7 +261,7 @@ mod tests {
 
     fn request(method: Method, uri: &str) -> Response<Full<Bytes>> {
         let request = Request::builder().method(method).uri(uri).body(()).unwrap();
-        StatsService::new(shared(), &PERIODS).respond(&request)
+        StatsService::new(shared()).respond(&request)
     }
 
     #[tokio::test]
@@ -286,6 +306,7 @@ mod tests {
 
     const OPTIONS: ServeOptions = ServeOptions {
         read_timeout: Duration::from_millis(200),
+        connection_limit: Duration::from_secs(1),
         shutdown_grace: Duration::from_millis(300),
     };
 
@@ -301,7 +322,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let server = tokio::spawn(serve(
             listener,
-            StatsService::new(shared(), &PERIODS),
+            StatsService::new(shared()),
             cancel.clone(),
             OPTIONS,
         ));
@@ -359,6 +380,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_never_reads_its_replies_is_disconnected() {
+        let running = start().await;
+        let mut deaf = TcpStream::connect(("127.0.0.1", running.port))
+            .await
+            .unwrap();
+        let requests = b"GET /stats.json HTTP/1.1\r\nhost: x\r\n\r\n".repeat(500);
+
+        let refused = tokio::time::timeout(Duration::from_secs(5), async {
+            while deaf.write_all(&requests).await.is_ok() {}
+        })
+        .await;
+
+        assert!(refused.is_ok(), "the connection should have been closed");
+        running.stop_within(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
     async fn an_idle_connection_does_not_hold_up_shutdown() {
         let running = start().await;
         let _idle = TcpStream::connect(("127.0.0.1", running.port))
@@ -392,5 +430,17 @@ mod tests {
         let port = first.local_addr().unwrap().port();
 
         assert!(bind(port).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn listens_on_ipv4_and_ipv6() {
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for host in ["127.0.0.1", "::1"] {
+            let connected = TcpStream::connect((host, port)).await;
+
+            assert!(connected.is_ok(), "{host}: {connected:?}");
+        }
     }
 }

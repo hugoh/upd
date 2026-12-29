@@ -26,6 +26,7 @@ jobs:
       pull-requests: read
     outputs:
       build: ${{ steps.filter.outputs.build }}
+      source: ${{ steps.filter.outputs.source }}
     steps:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -40,6 +41,28 @@ jobs:
               - mise.package.toml
               - .anodizer.yaml
               - .github/workflows/cross.yml
+            source:
+              - 'src/**'
+              - 'tests/**'
+
+  # The tests run on Linux only, so this is what compiles the macOS code of a pull request.
+  macos:
+    name: macOS check
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.source == 'true'
+    timeout-minutes: 15
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: hugoh/gh-workflows/setup@c848de5d0a3b0d96e2bf79db1baa24854f8486c5 # v1.56.0
+        with:
+          fetch-depth: "1"
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-shared-key: macos-check
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --all-targets
 
   # Proves every release target still builds and packages, without publishing. It mirrors the
   # release's build and merge jobs.
@@ -111,7 +134,7 @@ jobs:
 
   # Single required check: path-filtered jobs that never run would leave their own checks pending.
   anodizer-gate:
-    needs: [changes, anodizer, merge]
+    needs: [changes, macos, anodizer, merge]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

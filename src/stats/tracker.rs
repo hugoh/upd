@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_BUCKETS_MIN: u32 = 100;
 pub const DEFAULT_BUCKET_MAX_SPAN: Duration = Duration::from_mins(30);
 pub const MIN_BUCKET_INTERVAL: Duration = Duration::from_secs(1);
-/// Bounds a ring to about 800 KiB.
+/// Bounds a ring to about 1.6 MB.
 pub const MAX_BUCKETS_PER_PERIOD: u64 = 100_000;
 
 /// The sum of the buckets inside a report window.

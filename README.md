@@ -165,6 +165,8 @@ few behaviours changed. Read this before upgrading an existing setup.
 - A reload (`SIGHUP`) that finds an invalid file keeps the running configuration and logs the
   error. 4.x exited.
 - HTTP checks do not follow redirects: any response means the connection works. 4.x followed them.
+- HTTP checks connect directly and ignore `HTTP_PROXY` and similar variables: a proxy that answers
+  with an error page would make a dead connection look up.
 - A down-action command runs in its own process group, and anything it started is killed with it:
   when the connection comes back, before the next run, and when `upd` stops or reloads. That
   includes background processes left by a command that has already exited.

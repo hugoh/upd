@@ -134,7 +134,7 @@ impl Monitor {
                 stops.spawn(action.clone().run_stop(iteration));
             }
         } else if state.down.is_none() {
-            state.down = Some(action.start(state.owed_stop.take()));
+            state.down = Some(action.start(state.owed_stop.take(), stops));
         }
     }
 }
@@ -288,12 +288,9 @@ mod tests {
         }
 
         fn report(&self) -> crate::stats::status::Report {
-            self.status.lock().report(
-                &[Duration::from_secs(60)],
-                Instant::now(),
-                SystemTime::now(),
-                "t",
-            )
+            self.status
+                .lock()
+                .report(Instant::now(), SystemTime::now(), "t")
         }
     }
 
@@ -445,6 +442,39 @@ mod tests {
         })
         .await;
 
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_command_waits_for_a_stop_command_that_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events");
+        let target = Switch::new(false).await;
+        let mut action = down_action(dir.path(), None);
+        action.exec = append(&events, "exec");
+        action.stop_exec = Some(
+            Command::parse(&format!(
+                "sh -c 'echo begin >> {0}; sleep 1; echo end >> {0}'",
+                events.display()
+            ))
+            .unwrap(),
+        );
+        let fixture = start(target.addr, Some(action));
+        eventually("the command to run", || lines(&events).len() == 1).await;
+
+        target.set(true);
+        eventually("the stop command to start", || lines(&events).len() == 2).await;
+        target.set(false);
+        eventually("the command to run again", || {
+            lines(&events)
+                .iter()
+                .filter(|line| *line == "exec0")
+                .count()
+                == 2
+        })
+        .await;
+
+        assert_eq!(lines(&events), ["exec0", "begin", "end", "exec0"]);
         fixture.stop().await;
     }
 }

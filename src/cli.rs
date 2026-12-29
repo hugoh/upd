@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::builder::Resettable;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 use crate::version::VERSION;
 
@@ -25,10 +26,24 @@ pub struct Cli {
     pub debug: bool,
 }
 
+impl Cli {
+    /// Parses the command line, or exits with a message. An empty `UPD_CONFIG` counts as unset.
+    #[must_use]
+    pub fn from_command_line() -> Self {
+        let command = Self::command().mut_arg("config", |arg| {
+            if std::env::var_os("UPD_CONFIG").is_some_and(|value| value.is_empty()) {
+                arg.env(Resettable::Reset)
+            } else {
+                arg
+            }
+        });
+        Self::from_arg_matches(&command.get_matches()).unwrap_or_else(|err| err.exit())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn the_command_line_definition_is_consistent() {
