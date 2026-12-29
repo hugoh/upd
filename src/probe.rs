@@ -17,8 +17,8 @@ use crate::probe_spec::{ProbeSpec, Scheme};
 pub enum ProbeError {
     #[error("timed out after {0:?}")]
     Timeout(Duration),
-    #[error("error making request to {url}: {source}")]
-    Http { url: String, source: reqwest::Error },
+    #[error("error making request to {url}: {message}")]
+    Http { url: String, message: String },
     #[error("error connecting to {target}: {source}")]
     Connect {
         target: String,
@@ -199,15 +199,15 @@ impl Prober {
     async fn attempt(&self, spec: &ProbeSpec, timeout: Duration) -> Result<String, ProbeError> {
         match spec {
             ProbeSpec::Http { url } => {
-                let response = self
-                    .client
-                    .get(url.clone())
-                    .send()
-                    .await
-                    .map_err(|source| ProbeError::Http {
-                        url: url.to_string(),
-                        source,
-                    })?;
+                let response =
+                    self.client
+                        .get(url.clone())
+                        .send()
+                        .await
+                        .map_err(|err| ProbeError::Http {
+                            url: url.to_string(),
+                            message: format!("{:#}", anyhow::Error::new(err.without_url())),
+                        })?;
                 Ok(response.status().to_string())
             }
             ProbeSpec::Tcp { host, port } => {
@@ -464,7 +464,12 @@ mod tests {
 
         let outcome = prober().run(&http_spec(addr), TIMEOUT).await;
 
-        assert!(matches!(outcome.result, Err(ProbeError::Http { .. })));
+        let error = outcome.result.unwrap_err();
+        assert!(matches!(error, ProbeError::Http { .. }));
+        assert!(
+            error.to_string().to_lowercase().contains("refused"),
+            "it says why: {error}"
+        );
     }
 
     #[tokio::test]
