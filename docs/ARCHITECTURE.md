@@ -44,7 +44,9 @@ binary on the Tokio runtime.
   command and then, when the connection came back, runs `stopExec` in the same task, so the stop
   command always runs after the loop has quiesced. The monitor stops it in a tracked background
   task so a slow `stopExec` delays neither the next check nor a reload; shutdown waits for it.
-  Shutdown and reload abandon it instead, which skips `stopExec`.
+  Shutdown and reload abandon it instead, which skips `stopExec`. If the connection drops again
+  while a `stopExec` runs, the new down action waits for it to end before running `exec`, so the
+  two never overlap.
 - **Reload.** `supervise` keeps the `Status` across reloads, so history survives; the new
   generation starts with an unknown link state, so a down connection restarts its down action. The
   old down action is killed without running `stopExec`, since the connection has not come back. If
