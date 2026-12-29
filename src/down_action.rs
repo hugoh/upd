@@ -64,8 +64,8 @@ pub struct DownActionHandle {
 
 impl DownActionHandle {
     #[must_use]
-    pub fn status(&self) -> DownActionStatus {
-        *self.status.borrow()
+    pub fn status(&self) -> watch::Receiver<DownActionStatus> {
+        self.status.clone()
     }
 
     /// Ends the loop, kills the running command, then runs the stop command to completion.
@@ -500,7 +500,7 @@ mod tests {
         let handle = down.start(None, &TaskTracker::new());
 
         assert_eq!(
-            handle.status(),
+            *handle.status().borrow(),
             DownActionStatus {
                 iteration: 0,
                 sleep_time: secs(60),
@@ -518,7 +518,7 @@ mod tests {
         let handle = down.start(None, &TaskTracker::new());
 
         tokio::time::sleep(ms(100)).await;
-        assert!(handle.status().iteration >= 1);
+        assert!(handle.status().borrow().iteration >= 1);
         handle.stop().await;
 
         assert_eq!(lines(&dir.path().join("stop")).len(), 1);
@@ -632,7 +632,7 @@ mod tests {
 
         tokio::time::sleep(ms(200)).await;
 
-        let status = handle.status();
+        let status = *handle.status().borrow();
         assert!(status.backoff_capped);
         assert_eq!(status.sleep_time, ms(20));
         handle.stop().await;

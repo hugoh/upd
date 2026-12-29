@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
+use tokio::sync::watch;
 
 use super::format::{HumanDuration, HumanPercent};
 use super::tracker::{BucketConfig, Totals, Tracker};
@@ -79,7 +80,7 @@ pub struct Status {
     last_success: Option<Instant>,
     next_check: Option<Instant>,
     interval: Duration,
-    down_action: Option<DownActionStatus>,
+    down_action: Option<watch::Receiver<DownActionStatus>>,
 }
 
 impl Status {
@@ -137,7 +138,8 @@ impl Status {
         self.interval = interval;
     }
 
-    pub fn set_down_action(&mut self, status: Option<DownActionStatus>) {
+    /// Follows the progress of a down action, or none.
+    pub fn set_down_action(&mut self, status: Option<watch::Receiver<DownActionStatus>>) {
         self.down_action = status;
     }
 
@@ -172,7 +174,7 @@ impl Status {
                     .into(),
                 total_checks_run: self.checks,
             },
-            down_action: self.down_action,
+            down_action: self.down_action.as_ref().map(|status| *status.borrow()),
             uptime: now.saturating_duration_since(self.started).into(),
             version: version.to_owned(),
             generated_at: rfc3339_millis(generated_at),
@@ -369,14 +371,20 @@ mod tests {
     }
 
     #[test]
-    fn the_down_action_appears_when_set() {
+    fn the_down_action_is_reported_as_it_is_now() {
         let t0 = Instant::now();
         let mut status = Status::new(t0);
-        status.set_down_action(Some(DownActionStatus {
+        let (progress, receiver) = watch::channel(DownActionStatus {
+            iteration: 0,
+            sleep_time: secs(60),
+            backoff_capped: false,
+        });
+        status.set_down_action(Some(receiver));
+        progress.send_replace(DownActionStatus {
             iteration: 2,
             sleep_time: secs(90),
             backoff_capped: true,
-        }));
+        });
 
         let json = render(&status, &[], t0);
 
