@@ -1,7 +1,7 @@
 //! The HTTP endpoint that serves the statistics as JSON.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -90,13 +90,27 @@ fn plain(status: StatusCode) -> Response<Full<Bytes>> {
     response
 }
 
-/// Listens on all interfaces at `port`.
+/// Listens on all interfaces at `port`, over IPv6 and IPv4, or IPv4 alone where there is no IPv6.
 ///
 /// # Errors
 ///
 /// Fails when the port cannot be bound.
 pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await
+    match bind_dual_stack(port) {
+        Err(err) if err.kind() != std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        result => result,
+    }
+}
+
+fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    socket.set_reuseaddr(true)?;
+    // The system default may be to leave IPv4 out.
+    rustix::net::sockopt::set_ipv6_v6only(&socket, false)?;
+    socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// How long connections may take to send a request, and to finish when the server stops.
@@ -118,6 +132,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Clients beyond this many wait to be accepted, so that they cannot use up the file descriptors
 /// that the probes need.
 const MAX_CONNECTIONS: usize = 64;
+const LISTEN_BACKLOG: u32 = 1024;
 /// The pause after a connection cannot be accepted, as the next attempt is likely to fail too.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -420,5 +435,17 @@ mod tests {
         let port = first.local_addr().unwrap().port();
 
         assert!(bind(port).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn listens_on_ipv4_and_ipv6() {
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for host in ["127.0.0.1", "::1"] {
+            let connected = TcpStream::connect((host, port)).await;
+
+            assert!(connected.is_ok(), "{host}: {connected:?}");
+        }
     }
 }
