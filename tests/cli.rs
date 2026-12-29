@@ -542,3 +542,43 @@ fn a_crowd_of_stats_clients_does_not_make_the_connection_look_down() {
     signal(&child, "TERM");
     assert!(wait_for_exit(&mut child).success());
 }
+
+#[test]
+fn a_proxy_in_the_environment_does_not_answer_for_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upd.toml");
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut client in proxy.incoming().flatten() {
+            let _ = client.read(&mut [0_u8; 1024]);
+            let _ = client.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    let stats = free_port();
+    std::fs::write(
+        &path,
+        config(free_port(), stats, "").replace("tcp://", "http://"),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .arg("-c")
+        .arg(&path)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let json = wait_for("the first check", || {
+        fetch(stats).filter(|json| json["loop"]["totalChecksRun"].as_u64() >= Some(1))
+    });
+
+    signal(&child, "TERM");
+    assert!(wait_for_exit(&mut child).success());
+    assert_eq!(json["isUp"], false);
+}

@@ -171,6 +171,8 @@ impl Prober {
                 .user_agent(format!("upd/{version}"))
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(0)
+                // Any response counts as success, so a proxy's own error page would hide an outage.
+                .no_proxy()
                 .dns_resolver(Arc::new(resolver.clone()))
         };
         let client = match builder().build() {
