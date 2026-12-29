@@ -288,12 +288,9 @@ mod tests {
         }
 
         fn report(&self) -> crate::stats::status::Report {
-            self.status.lock().report(
-                &[Duration::from_secs(60)],
-                Instant::now(),
-                SystemTime::now(),
-                "t",
-            )
+            self.status
+                .lock()
+                .report(Instant::now(), SystemTime::now(), "t")
         }
     }
 

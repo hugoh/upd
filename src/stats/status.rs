@@ -149,16 +149,10 @@ impl Status {
     }
 
     #[must_use]
-    pub fn report(
-        &self,
-        periods: &[Duration],
-        now: Instant,
-        generated_at: SystemTime,
-        version: &str,
-    ) -> Report {
+    pub fn report(&self, now: Instant, generated_at: SystemTime, version: &str) -> Report {
         Report {
             up: self.is_up(),
-            periods: self.period_reports(periods, now),
+            periods: self.period_reports(now),
             loop_status: LoopReport {
                 last_success: self
                     .last_success
@@ -181,8 +175,8 @@ impl Status {
         }
     }
 
-    fn period_reports(&self, periods: &[Duration], now: Instant) -> Vec<PeriodReport> {
-        let Some(tracker) = &self.tracker else {
+    fn period_reports(&self, now: Instant) -> Vec<PeriodReport> {
+        let (Some(tracker), Some((periods, _))) = (&self.tracker, &self.configured) else {
             return Vec::new();
         };
 
@@ -243,8 +237,8 @@ mod tests {
         assert_eq!(rfc3339_millis(time), "1970-01-01T00:00:01.500Z");
     }
 
-    fn render(status: &Status, periods: &[Duration], now: Instant) -> serde_json::Value {
-        let report = status.report(periods, now, SystemTime::UNIX_EPOCH, "9.9.9");
+    fn render(status: &Status, now: Instant) -> serde_json::Value {
+        let report = status.report(now, SystemTime::UNIX_EPOCH, "9.9.9");
         serde_json::to_value(report).unwrap()
     }
 
@@ -255,7 +249,7 @@ mod tests {
         status.record_round(true, t0 + secs(1));
         status.set_schedule(t0 + secs(11), secs(10));
 
-        let json = render(&status, &[], t0 + secs(5));
+        let json = render(&status, t0 + secs(5));
 
         assert_eq!(json["isUp"], true);
         assert_eq!(json["reports"], json!([]));
@@ -274,7 +268,7 @@ mod tests {
         let t0 = Instant::now();
         let status = Status::new(t0);
 
-        let json = render(&status, &[], t0);
+        let json = render(&status, t0);
 
         assert_eq!(json["isUp"], false);
         assert!(json["loop"].get("lastSuccess").is_none());
@@ -293,7 +287,7 @@ mod tests {
         status.record_round(false, t0 + secs(31));
         status.record_round(false, t0 + secs(61));
 
-        let json = render(&status, &periods, t0 + secs(61));
+        let json = render(&status, t0 + secs(61));
 
         let minute = &json["reports"][0];
         assert_eq!(minute["period"], "1m");
@@ -316,7 +310,7 @@ mod tests {
         status.configure(&periods, BucketConfig::default(), t0);
         status.record_round(true, t0 + secs(1));
 
-        let json = render(&status, &periods, t0 + secs(2));
+        let json = render(&status, t0 + secs(2));
 
         assert_eq!(json["reports"][0]["failureRate"], "Not computed");
     }
@@ -329,7 +323,7 @@ mod tests {
         status.configure(&periods, BucketConfig::default(), t0);
         status.record_round(true, t0 + secs(1));
 
-        let json = render(&status, &periods, t0 + secs(2));
+        let json = render(&status, t0 + secs(2));
 
         assert_eq!(json["reports"][0]["availability"], "Not computed");
         assert_eq!(json["reports"][0]["downTime"], "Not computed");
@@ -344,7 +338,7 @@ mod tests {
         status.record_round(true, t0 + secs(1));
         status.record_round(true, t0 + secs(121));
 
-        let json = render(&status, &periods, t0 + secs(122));
+        let json = render(&status, t0 + secs(122));
 
         assert_eq!(json["reports"][0]["coverage"], "2m");
         assert_eq!(json["reports"][0]["availability"], "100.000 %");
@@ -360,7 +354,7 @@ mod tests {
         for minute in 0..=3 * 1440 {
             let now = t0 + secs(minute * 60);
             status.record_round(true, now);
-            let json = render(&status, &periods, now + secs(30));
+            let json = render(&status, now + secs(30));
 
             assert_eq!(
                 json["reports"][0].get("coverage").is_some(),
@@ -386,7 +380,7 @@ mod tests {
             backoff_capped: true,
         });
 
-        let json = render(&status, &[], t0);
+        let json = render(&status, t0);
 
         assert_eq!(
             json["downAction"],
@@ -404,7 +398,7 @@ mod tests {
 
         status.configure(&periods, BucketConfig::default(), t0 + secs(2));
 
-        let json = render(&status, &periods, t0 + secs(3));
+        let json = render(&status, t0 + secs(3));
         assert_eq!(json["reports"][0]["totalProbes"], 1);
     }
 
@@ -417,7 +411,7 @@ mod tests {
 
         status.configure(&[secs(120)], BucketConfig::default(), t0 + secs(2));
 
-        let json = render(&status, &[secs(120)], t0 + secs(3));
+        let json = render(&status, t0 + secs(3));
         assert_eq!(json["reports"][0]["totalProbes"], 0);
     }
 
@@ -429,6 +423,6 @@ mod tests {
 
         status.configure(&[], BucketConfig::default(), t0);
 
-        assert_eq!(render(&status, &[secs(60)], t0)["reports"], json!([]));
+        assert_eq!(render(&status, t0)["reports"], json!([]));
     }
 }

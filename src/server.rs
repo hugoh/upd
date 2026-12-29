@@ -27,17 +27,12 @@ pub const STATS_ROUTE: &str = "/stats.json";
 #[derive(Clone)]
 pub struct StatsService {
     status: Shared,
-    periods: Arc<[Duration]>,
 }
 
 impl StatsService {
-    /// A service reporting on `periods`.
     #[must_use]
-    pub fn new(status: Shared, periods: &[Duration]) -> Self {
-        Self {
-            status,
-            periods: periods.into(),
-        }
+    pub fn new(status: Shared) -> Self {
+        Self { status }
     }
 
     /// The response to `request`: the report for `GET /stats.json`, an error for anything else.
@@ -62,10 +57,10 @@ impl StatsService {
 
     fn report(&self) -> Response<Full<Bytes>> {
         debug!("stats requested");
-        let report =
-            self.status
-                .lock()
-                .report(&self.periods, Instant::now(), SystemTime::now(), VERSION);
+        let report = self
+            .status
+            .lock()
+            .report(Instant::now(), SystemTime::now(), VERSION);
 
         match serde_json::to_string_pretty(&report) {
             Ok(body) => {
@@ -266,7 +261,7 @@ mod tests {
 
     fn request(method: Method, uri: &str) -> Response<Full<Bytes>> {
         let request = Request::builder().method(method).uri(uri).body(()).unwrap();
-        StatsService::new(shared(), &PERIODS).respond(&request)
+        StatsService::new(shared()).respond(&request)
     }
 
     #[tokio::test]
@@ -327,7 +322,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let server = tokio::spawn(serve(
             listener,
-            StatsService::new(shared(), &PERIODS),
+            StatsService::new(shared()),
             cancel.clone(),
             OPTIONS,
         ));

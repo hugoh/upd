@@ -160,7 +160,7 @@ async fn run_generation(
         Some(port) => match server::bind(port.get()).await {
             Ok(listener) => Some(tokio::spawn(server::serve(
                 listener,
-                StatsService::new(status.clone(), &settings.stats.reports),
+                StatsService::new(status.clone()),
                 cancel.clone(),
                 ServeOptions::new(settings.stats.read_timeout),
             ))),
