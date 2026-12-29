@@ -1,13 +1,12 @@
 use std::process::ExitCode;
 
-use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use upd::{app, cli::Cli, config, signals, telemetry};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_command_line();
     let config_path = match cli.config {
         Some(path) => Ok(path),
         None => config::default_path(std::path::Path::is_file),

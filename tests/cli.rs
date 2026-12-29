@@ -223,6 +223,33 @@ fn the_config_file_can_come_from_the_environment() {
 }
 
 #[test]
+fn an_empty_config_variable_counts_as_unset() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".upd.toml"), "broken [").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(BIN)
+            .args(args)
+            .current_dir(dir.path())
+            .env("UPD_CONFIG", "")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let from_default = run(&[]);
+    let from_empty_option = run(&["--config", ""]);
+
+    assert!(
+        from_default.contains("cannot configure app"),
+        "{from_default}"
+    );
+    assert!(
+        from_empty_option.contains("a value is required"),
+        "{from_empty_option}"
+    );
+}
+
+#[test]
 fn environment_variables_are_expanded_in_the_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upd.toml");
